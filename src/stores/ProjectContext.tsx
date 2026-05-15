@@ -6,7 +6,7 @@ import { useAuth } from './AuthContext'
 interface ProjectState {
   currentProject: ProjectWithMeta | null
   currentRole: ProjectMemberRole | null
-  setProject: (projectId: string) => void
+  setProject: (projectId: string) => Promise<void>
   clearProject: () => void
   refreshProject: () => void
 }
@@ -18,13 +18,15 @@ export function ProjectProvider({ children }: { children: ReactNode }) {
   const [currentProject, setCurrentProject] = useState<ProjectWithMeta | null>(null)
   const [currentRole, setCurrentRole] = useState<ProjectMemberRole | null>(null)
 
-  const setProject = useCallback((projectId: string) => {
+  const setProject = useCallback(async (projectId: string) => {
     if (!user) return
-    const project = mockDb.projects.get(projectId)
+    const project = await mockDb.projects.get(projectId)
     if (!project) return
-    const role = mockDb.projects.getUserRole(projectId, user.id)
-    const memberCount = mockDb.members.list(projectId).length
-    const groupCount = mockDb.groups.list(projectId).length
+    const role = await mockDb.projects.getUserRole(projectId, user.id)
+    const members = await mockDb.members.list(projectId)
+    const groups = await mockDb.groups.list(projectId)
+    const memberCount = members.length
+    const groupCount = groups.length
     setCurrentProject({ ...project, member_count: memberCount, group_count: groupCount, user_role: role as ProjectMemberRole })
     setCurrentRole(role as ProjectMemberRole)
   }, [user])

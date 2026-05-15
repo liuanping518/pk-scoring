@@ -6,7 +6,6 @@ import { ToastProvider } from '@/components/ui/toast'
 import { AuthGuard } from '@/components/layout/AuthGuard'
 import { ProjectGuard, OwnerGuard } from '@/components/layout/ProjectGuard'
 import { AppShell } from '@/components/layout/AppShell'
-import { seedMockData } from '@/services/mockDb'
 import { LoginPage } from '@/pages/LoginPage'
 import { RegisterPage } from '@/pages/RegisterPage'
 import { ProjectListPage } from '@/pages/ProjectListPage'
@@ -18,9 +17,6 @@ import { SettingsPage } from '@/pages/SettingsPage'
 import { GroupManagePage } from '@/pages/GroupManagePage'
 import { ScoreRecordsPage } from '@/pages/ScoreRecordsPage'
 import { ProfilePage } from '@/pages/ProfilePage'
-
-// Seed mock data on import
-seedMockData()
 
 const queryClient = new QueryClient({
   defaultOptions: {

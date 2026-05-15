@@ -1,7 +1,6 @@
 import { createContext, useContext, useState, useEffect, useCallback, type ReactNode } from 'react'
 import type { User } from '@/types/app'
-import { mockDb } from '@/services/mockDb'
-import { supabase } from '@/config/supabase'
+import { mockDb, getCurrentToken, setCurrentToken, removeCurrentToken } from '@/services/mockDb'
 
 interface AuthState {
   user: User | null
@@ -22,60 +21,40 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [loading, setLoading] = useState(true)
 
   useEffect(() => {
-    // Listen for auth state changes from Supabase
-    const { data: { subscription } } = supabase.auth.onAuthStateChange((_event, _session) => {
-      if (_session) {
-        // Build user from session
-        const u = _session.user
-        setUser({
-          id: u.id,
-          nickname: u.user_metadata?.nickname || u.email || '用户',
-          email: u.email || '',
-          phone: u.phone || '',
-          created_at: u.created_at || '',
-          updated_at: u.updated_at || '',
-        })
-        setSession({ access_token: _session.access_token })
-      } else {
-        setUser(null)
-        setSession(null)
-      }
-    })
-
-    // Check initial session
-    supabase.auth.getSession().then(({ data }) => {
-      if (data.session) {
-        const u = data.session.user
-        setUser({
-          id: u.id,
-          nickname: u.user_metadata?.nickname || u.email || '用户',
-          email: u.email || '',
-          phone: u.phone || '',
-          created_at: u.created_at || '',
-          updated_at: u.updated_at || '',
-        })
-        setSession({ access_token: data.session.access_token })
-      }
+    const token = getCurrentToken()
+    if (token) {
+      mockDb.auth.getSession(token).then(result => {
+        if (result) {
+          setUser(result.user)
+          setSession(result.session)
+        } else {
+          removeCurrentToken()
+        }
+        setLoading(false)
+      })
+    } else {
       setLoading(false)
-    })
-
-    return () => {
-      subscription.unsubscribe()
     }
   }, [])
 
   const signIn = useCallback(async (identifier: string, password: string) => {
     const result = await mockDb.auth.signIn(identifier, password)
+    setUser(result.user)
+    setSession(result.session)
+    setCurrentToken(result.session.access_token)
     return result.user
   }, [])
 
   const signUp = useCallback(async (identifier: string, password: string, nickname: string, phone?: string) => {
     const result = await mockDb.auth.signUp(identifier, password, nickname, phone)
+    setUser(result.user)
+    setSession(result.session)
+    setCurrentToken(result.session.access_token)
     return result.user
   }, [])
 
   const signOut = useCallback(async () => {
-    await mockDb.auth.signOut()
+    removeCurrentToken()
     setUser(null)
     setSession(null)
   }, [])

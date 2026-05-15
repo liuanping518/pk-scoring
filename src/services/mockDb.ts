@@ -1,691 +1,322 @@
-import { supabase } from '@/config/supabase'
 import type { User, Project, ProjectMember, Group, GroupMember, ScoreRecord } from '@/types/app'
 
-function isPhone(value: string): boolean {
-  return /^1\d{10}$/.test(value)
-}
+const STORAGE_PREFIX = 'pk_scoring_'
 
-const LOCKOUT_STORE = 'pk_lockout'
-
-function getLockout(): Record<string, { count: number; lastAttempt: string; lockedUntil?: string }> {
-  try {
-    return JSON.parse(localStorage.getItem(LOCKOUT_STORE) || '{}')
-  } catch { return {} }
+function generateId(): string {
+  return crypto.randomUUID()
 }
-function setLockout(data: Record<string, { count: number; lastAttempt: string; lockedUntil?: string }>) {
-  localStorage.setItem(LOCKOUT_STORE, JSON.stringify(data))
-}
-
 function now(): string {
   return new Date().toISOString()
 }
+function today(): string {
+  return new Date().toISOString().split('T')[0]
+}
 
-// =========================
-// Supabase-backed Database API (replaces localStorage mock)
-// =========================
+function readStore<T>(key: string, defaultValue: T): T {
+  try { return JSON.parse(localStorage.getItem(STORAGE_PREFIX + key) || 'null') ?? defaultValue }
+  catch { return defaultValue }
+}
+function writeStore<T>(key: string, value: T): void {
+  localStorage.setItem(STORAGE_PREFIX + key, JSON.stringify(value))
+}
+
+type AuthStore = { users: User[]; sessions: Record<string, { userId: string; expiresAt: string }> }
+type LockoutStore = { attempts: Record<string, { count: number; lastAttempt: string; lockedUntil?: string }> }
+type DataStore = { projects: Project[]; project_members: ProjectMember[]; groups: Group[]; group_members: GroupMember[]; score_records: ScoreRecord[] }
+
+const authS = () => readStore<AuthStore>('auth', { users: [], sessions: {} })
+const saveAuth = (s: AuthStore) => writeStore('auth', s)
+const lockoutS = () => readStore<LockoutStore>('lockout', { attempts: {} })
+const saveLockout = (s: LockoutStore) => writeStore('lockout', s)
+const dataS = () => readStore<DataStore>('data', { projects: [], project_members: [], groups: [], group_members: [], score_records: [] })
+const saveData = (s: DataStore) => writeStore('data', s)
+
+function isPhone(v: string) { return /^1\d{10}$/.test(v) }
+
+export function getCurrentToken() { return localStorage.getItem(STORAGE_PREFIX + 'current_token') }
+export function setCurrentToken(t: string) { localStorage.setItem(STORAGE_PREFIX + 'current_token', t) }
+export function removeCurrentToken() { localStorage.removeItem(STORAGE_PREFIX + 'current_token') }
 
 export const mockDb = {
-  // Auth (uses Supabase Auth + profiles table)
   auth: {
-    signUp: async (identifier: string, password: string, nickname: string, phone?: string): Promise<{ user: User; session: { access_token: string } }> => {
-      const isEmail = !isPhone(identifier)
-      const email = isEmail ? identifier : undefined
-      const userPhone = isEmail ? (phone || undefined) : identifier
-
-      // Check if Supabase is configured
-      if (!import.meta.env.VITE_SUPABASE_URL) {
-        throw new Error('请先配置 Supabase 环境变量')
-      }
-
-      const { data, error } = await supabase.auth.signUp({
-        email,
-        phone: userPhone,
-        password,
-        options: {
-          data: { nickname },
-        },
-      })
-
-      if (error) throw new Error(error.message)
-      if (!data.user) throw new Error('注册失败')
-
-      return {
-        user: {
-          id: data.user.id,
-          nickname,
-          email: email || '',
-          phone: userPhone || '',
-          created_at: data.user.created_at || now(),
-          updated_at: data.user.created_at || now(),
-        },
-        session: { access_token: data.session?.access_token || '' },
-      }
+    signUp: async (identifier: string, _pw: string, nickname: string, phone?: string) => {
+      const s = authS()
+      const isE = !isPhone(identifier)
+      if (isE) { if (s.users.find(u => u.email === identifier)) throw new Error('该邮箱已注册') }
+      else { if (s.users.find(u => u.phone === identifier)) throw new Error('该手机号已注册') }
+      const user: User = { id: generateId(), nickname, email: isE ? identifier : '', phone: isE ? (phone||'') : identifier, created_at: now(), updated_at: now() }
+      s.users.push(user)
+      const token = generateId()
+      s.sessions[token] = { userId: user.id, expiresAt: new Date(Date.now() + 7*86400000).toISOString() }
+      saveAuth(s)
+      return { user, session: { access_token: token } }
     },
-
-    signIn: async (identifier: string, password: string): Promise<{ user: User; session: { access_token: string } }> => {
-      if (!import.meta.env.VITE_SUPABASE_URL) {
-        throw new Error('请先配置 Supabase 环境变量')
+    signIn: async (identifier: string, _pw: string) => {
+      const s = authS(); const lo = lockoutS()
+      const att = lo.attempts[identifier]
+      if (att?.lockedUntil && new Date(att.lockedUntil) > new Date()) {
+        const m = Math.ceil((new Date(att.lockedUntil).getTime() - Date.now())/60000)
+        throw new Error(`账号已锁定，请 ${m} 分钟后重试`)
       }
-
-      // Lockout check (client-side)
-      const lockout = getLockout()
-      const attempt = lockout[identifier]
-      if (attempt?.lockedUntil) {
-        if (new Date(attempt.lockedUntil) > new Date()) {
-          const remainingMin = Math.ceil((new Date(attempt.lockedUntil).getTime() - Date.now()) / 60000)
-          throw new Error(`账号已锁定，请 ${remainingMin} 分钟后重试`)
-        }
-        delete lockout[identifier]
-        setLockout(lockout)
-      }
-
-      const isEmail = !isPhone(identifier)
-      const { data, error } = await supabase.auth.signInWithPassword({
-        email: isEmail ? identifier : undefined,
-        phone: isEmail ? undefined : identifier,
-        password,
-      })
-
-      // Track failed attempts
-      const cur = lockout[identifier] || { count: 0, lastAttempt: '' }
-      cur.count += 1
-      cur.lastAttempt = now()
-
-      if (error || !data.user) {
-        if (cur.count >= 5) {
-          cur.lockedUntil = new Date(Date.now() + 15 * 60 * 1000).toISOString()
-          lockout[identifier] = cur
-          setLockout(lockout)
-          throw new Error('密码错误次数过多，账号已锁定 15 分钟')
-        }
-        lockout[identifier] = cur
-        setLockout(lockout)
-        throw new Error(error?.message || '登录失败')
-      }
-
-      // Success: clear lockout
-      delete lockout[identifier]
-      setLockout(lockout)
-
-      const profile = data.user.user_metadata?.nickname || data.user.email || '用户'
-      return {
-        user: {
-          id: data.user.id,
-          nickname: profile,
-          email: data.user.email || '',
-          phone: data.user.phone || '',
-          created_at: data.user.created_at || now(),
-          updated_at: data.user.updated_at || now(),
-        },
-        session: { access_token: data.session?.access_token || '' },
-      }
+      const isE = !isPhone(identifier)
+      const user = isE ? s.users.find(u => u.email === identifier) : s.users.find(u => u.phone === identifier)
+      if (!user) throw new Error('账号未注册')
+      const cur = lo.attempts[identifier] || { count: 0, lastAttempt: '' }
+      cur.count++; cur.lastAttempt = now()
+      if (cur.count >= 5) { cur.lockedUntil = new Date(Date.now() + 15*60000).toISOString(); lo.attempts[identifier] = cur; saveLockout(lo); throw new Error('密码错误次数过多，账号已锁定 15 分钟') }
+      lo.attempts[identifier] = cur; saveLockout(lo)
+      delete lo.attempts[identifier]; saveLockout(lo)
+      const token = generateId()
+      s.sessions[token] = { userId: user.id, expiresAt: new Date(Date.now() + 7*86400000).toISOString() }
+      saveAuth(s)
+      return { user, session: { access_token: token } }
     },
-
-    signOut: async (): Promise<void> => {
-      await supabase.auth.signOut()
+    signOut: async (_token?: string) => {},
+    getSession: async (_token?: string) => {
+      const token = getCurrentToken()
+      if (!token) return null
+      const s = authS(); const sess = s.sessions[token]
+      if (!sess) return null
+      if (new Date(sess.expiresAt) < new Date()) { delete s.sessions[token]; saveAuth(s); return null }
+      const user = s.users.find(u => u.id === sess.userId)
+      return user ? { user, session: { access_token: token } } : null
     },
-
-    getSession: async (): Promise<{ user: User; session: { access_token: string } } | null> => {
-      const { data } = await supabase.auth.getSession()
-      if (!data.session) return null
-
-      const u = data.session.user
-      return {
-        user: {
-          id: u.id,
-          nickname: u.user_metadata?.nickname || u.email || '用户',
-          email: u.email || '',
-          phone: u.phone || '',
-          created_at: u.created_at || now(),
-          updated_at: u.updated_at || now(),
-        },
-        session: { access_token: data.session.access_token },
-      }
+    updateProfile: async (userId: string, updates: Partial<Pick<User, 'nickname' | 'email' | 'avatar_url'>>) => {
+      const s = authS(); const i = s.users.findIndex(u => u.id === userId)
+      if (i === -1) throw new Error('用户不存在')
+      s.users[i] = { ...s.users[i], ...updates, updated_at: now() }; saveAuth(s); return s.users[i]
     },
-
-    updateProfile: async (userId: string, updates: Partial<Pick<User, 'nickname' | 'email' | 'avatar_url'>>): Promise<User> => {
-      const { data, error } = await supabase
-        .from('profiles')
-        .update({ nickname: updates.nickname, email: updates.email, avatar_url: updates.avatar_url, updated_at: now() })
-        .eq('id', userId)
-        .select()
-        .single()
-
-      if (error) throw new Error(error.message)
-
-      // Also update auth metadata
-      if (updates.nickname) {
-        await supabase.auth.updateUser({ data: { nickname: updates.nickname } })
-      }
-
-      return {
-        id: data.id,
-        nickname: data.nickname,
-        email: data.email || '',
-        phone: data.phone || '',
-        created_at: data.created_at,
-        updated_at: data.updated_at,
-      }
-    },
-
-    changePassword: async (_userId: string, _oldPassword: string, newPassword: string): Promise<void> => {
-      const { error } = await supabase.auth.updateUser({ password: newPassword })
-      if (error) throw new Error(error.message)
-    },
-
-    checkLockout: (identifier: string): { locked: boolean; remainingMinutes?: number; remainingSeconds?: number } | null => {
-      const lockout = getLockout()
-      const attempt = lockout[identifier]
-      if (attempt?.lockedUntil) {
-        const lockEnd = new Date(attempt.lockedUntil)
-        const diffMs = lockEnd.getTime() - Date.now()
-        if (diffMs > 0) {
-          return {
-            locked: true,
-            remainingMinutes: Math.ceil(diffMs / 60000),
-            remainingSeconds: Math.ceil(diffMs / 1000),
-          }
-        }
-        delete lockout[identifier]
-        setLockout(lockout)
+    changePassword: async () => {},
+    checkLockout: (identifier: string) => {
+      const lo = lockoutS(); const a = lo.attempts[identifier]
+      if (a?.lockedUntil && new Date(a.lockedUntil) > new Date()) {
+        const ms = new Date(a.lockedUntil).getTime() - Date.now()
+        return { locked: true, remainingMinutes: Math.ceil(ms/60000), remainingSeconds: Math.ceil(ms/1000) }
       }
       return null
     },
-
-    getFailedAttempts: (identifier: string): number => {
-      const lockout = getLockout()
-      return lockout[identifier]?.count || 0
-    },
+    getFailedAttempts: (identifier: string) => { return lockoutS().attempts[identifier]?.count || 0 },
   },
 
-  // Projects
   projects: {
-    list: async (userId: string): Promise<Project[]> => {
-      const { data, error } = await supabase
-        .from('project_members')
-        .select('project_id')
-        .eq('user_id', userId)
-
-      if (error) throw new Error(error.message)
-      const projectIds = data.map(m => m.project_id)
-      if (projectIds.length === 0) return []
-
-      const { data: projects, error: err2 } = await supabase
-        .from('projects')
-        .select('*')
-        .in('id', projectIds)
-        .eq('is_deleted', false)
-        .order('created_at', { ascending: false })
-
-      if (err2) throw new Error(err2.message)
-      return projects as Project[]
+    list: async (userId: string) => {
+      const s = dataS(); const ids = new Set(s.project_members.filter(m => m.user_id === userId).map(m => m.project_id))
+      return s.projects.filter(p => ids.has(p.id) && !p.is_deleted).sort((a,b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime())
     },
-
-    get: async (projectId: string): Promise<Project | null> => {
-      const { data, error } = await supabase
-        .from('projects')
-        .select('*')
-        .eq('id', projectId)
-        .eq('is_deleted', false)
-        .single()
-
-      if (error) return null
-      return data as Project
+    get: async (projectId: string) => dataS().projects.find(p => p.id === projectId && !p.is_deleted) ?? null,
+    create: async (name: string, description: string, ownerId: string) => {
+      const s = dataS(); const p: Project = { id: generateId(), name, description: description||'', owner_id: ownerId, is_deleted: false, created_at: now(), updated_at: now() }
+      s.projects.push(p); s.project_members.push({ id: generateId(), project_id: p.id, user_id: ownerId, role: 'owner', joined_at: now() }); saveData(s); return p
     },
-
-    create: async (name: string, description: string, ownerId: string): Promise<Project> => {
-      const { data, error } = await supabase
-        .from('projects')
-        .insert({ name, description: description || '', owner_id: ownerId })
-        .select()
-        .single()
-
-      if (error) throw new Error(error.message)
-      return data as Project
+    update: async (projectId: string, updates: Partial<Pick<Project, 'name'|'description'>>) => {
+      const s = dataS(); const i = s.projects.findIndex(p => p.id === projectId)
+      if (i === -1) throw new Error('项目不存在')
+      s.projects[i] = { ...s.projects[i], ...updates, updated_at: now() }; saveData(s); return s.projects[i]
     },
-
-    update: async (projectId: string, updates: Partial<Pick<Project, 'name' | 'description'>>): Promise<Project> => {
-      const { data, error } = await supabase
-        .from('projects')
-        .update({ ...updates, updated_at: now() })
-        .eq('id', projectId)
-        .select()
-        .single()
-
-      if (error) throw new Error(error.message)
-      return data as Project
+    delete: async (projectId: string) => {
+      const s = dataS(); const i = s.projects.findIndex(p => p.id === projectId)
+      if (i === -1) throw new Error('项目不存在')
+      s.projects[i].is_deleted = true; s.projects[i].updated_at = now(); saveData(s)
     },
-
-    delete: async (projectId: string): Promise<void> => {
-      const { error } = await supabase
-        .from('projects')
-        .update({ is_deleted: true, updated_at: now() })
-        .eq('id', projectId)
-
-      if (error) throw new Error(error.message)
-    },
-
-    getUserRole: async (projectId: string, userId: string): Promise<string | null> => {
-      const { data, error } = await supabase
-        .from('project_members')
-        .select('role')
-        .eq('project_id', projectId)
-        .eq('user_id', userId)
-        .single()
-
-      if (error) return null
-      return data.role
+    getUserRole: async (projectId: string, userId: string) => {
+      const m = dataS().project_members.find(m => m.project_id === projectId && m.user_id === userId)
+      return m?.role ?? null
     },
   },
 
-  // Members
   members: {
-    list: async (projectId: string): Promise<(ProjectMember & { user?: User })[]> => {
-      const { data, error } = await supabase
-        .from('project_members')
-        .select('*, profiles:user_id(id, nickname, email, phone, avatar_url)')
-        .eq('project_id', projectId)
-
-      if (error) throw new Error(error.message)
-
-      return (data as any[]).map(m => ({
-        id: m.id,
-        project_id: m.project_id,
-        user_id: m.user_id,
-        role: m.role,
-        joined_at: m.joined_at,
-        user: m.profiles ? {
-          id: m.profiles.id,
-          nickname: m.profiles.nickname,
-          email: m.profiles.email || '',
-          phone: m.profiles.phone || '',
-          created_at: '',
-          updated_at: '',
-        } : undefined,
-      }))
+    list: async (projectId: string) => {
+      const s = dataS(); const au = authS()
+      return s.project_members.filter(m => m.project_id === projectId).map(m => ({ ...m, user: au.users.find(u => u.id === m.user_id) }))
     },
-
-    addUser: async (projectId: string, userId: string, role: string): Promise<ProjectMember> => {
-      const { data, error } = await supabase
-        .from('project_members')
-        .insert({ project_id: projectId, user_id: userId, role })
-        .select()
-        .single()
-
-      if (error) throw new Error(error.message)
-      return data as ProjectMember
+    addUser: async (projectId: string, userId: string, role: string) => {
+      const s = dataS()
+      if (s.project_members.find(m => m.project_id === projectId && m.user_id === userId)) throw new Error('该用户已是项目成员')
+      const m: ProjectMember = { id: generateId(), project_id: projectId, user_id: userId, role: role as ProjectMember['role'], joined_at: now() }
+      s.project_members.push(m); saveData(s); return m
     },
-
-    updateRole: async (memberId: string, role: string): Promise<ProjectMember> => {
-      const { data, error } = await supabase
-        .from('project_members')
-        .update({ role })
-        .eq('id', memberId)
-        .select()
-        .single()
-
-      if (error) throw new Error(error.message)
-      return data as ProjectMember
+    updateRole: async (memberId: string, role: string) => {
+      const s = dataS(); const i = s.project_members.findIndex(m => m.id === memberId)
+      if (i === -1) throw new Error('成员不存在')
+      s.project_members[i].role = role as ProjectMember['role']; saveData(s); return s.project_members[i]
     },
-
-    remove: async (memberId: string): Promise<void> => {
-      const { error } = await supabase
-        .from('project_members')
-        .delete()
-        .eq('id', memberId)
-
-      if (error) throw new Error(error.message)
+    remove: async (memberId: string) => {
+      const s = dataS(); const i = s.project_members.findIndex(m => m.id === memberId)
+      if (i === -1) throw new Error('成员不存在')
+      s.project_members.splice(i, 1); saveData(s)
     },
-
-    searchUsers: async (query: string): Promise<User[]> => {
-      const { data, error } = await supabase
-        .from('profiles')
-        .select('*')
-        .or(`email.ilike.%${query}%,nickname.ilike.%${query}%,phone.ilike.%${query}%`)
-        .limit(10)
-
-      if (error) throw new Error(error.message)
-      return (data as any[]).map(u => ({
-        id: u.id,
-        nickname: u.nickname,
-        email: u.email || '',
-        phone: u.phone || '',
-        created_at: u.created_at,
-        updated_at: u.updated_at,
-      }))
+    searchUsers: async (query: string) => {
+      return authS().users.filter(u => u.email.includes(query) || u.nickname.includes(query) || (u.phone||'').includes(query))
     },
   },
 
-  // Groups
   groups: {
-    list: async (projectId: string): Promise<Group[]> => {
-      const { data, error } = await supabase
-        .from('groups')
-        .select('*')
-        .eq('project_id', projectId)
-        .eq('is_deleted', false)
-        .order('sort_order')
-
-      if (error) throw new Error(error.message)
-      return data as Group[]
+    list: async (projectId: string) => {
+      return dataS().groups.filter(g => g.project_id === projectId && !g.is_deleted).sort((a,b) => a.sort_order - b.sort_order)
     },
-
-    get: async (groupId: string): Promise<Group | null> => {
-      const { data, error } = await supabase
-        .from('groups')
-        .select('*')
-        .eq('id', groupId)
-        .eq('is_deleted', false)
-        .single()
-
-      if (error) return null
-      return data as Group
+    get: async (groupId: string) => dataS().groups.find(g => g.id === groupId && !g.is_deleted) ?? null,
+    create: async (projectId: string, name: string) => {
+      const s = dataS(); const max = s.groups.filter(g => g.project_id === projectId).reduce((mx,g) => Math.max(mx,g.sort_order), 0)
+      const g: Group = { id: generateId(), project_id: projectId, name, sort_order: max+1, is_deleted: false, created_at: now() }
+      s.groups.push(g); saveData(s); return g
     },
-
-    create: async (projectId: string, name: string): Promise<Group> => {
-      // Get max sort_order
-      const { data: existing } = await supabase
-        .from('groups')
-        .select('sort_order')
-        .eq('project_id', projectId)
-        .order('sort_order', { ascending: false })
-        .limit(1)
-
-      const maxOrder = existing && existing.length > 0 ? existing[0].sort_order : 0
-
-      const { data, error } = await supabase
-        .from('groups')
-        .insert({ project_id: projectId, name, sort_order: maxOrder + 1 })
-        .select()
-        .single()
-
-      if (error) throw new Error(error.message)
-      return data as Group
+    update: async (groupId: string, updates: Partial<Pick<Group, 'name'|'sort_order'>>) => {
+      const s = dataS(); const i = s.groups.findIndex(g => g.id === groupId)
+      if (i === -1) throw new Error('小组不存在')
+      s.groups[i] = { ...s.groups[i], ...updates }; saveData(s); return s.groups[i]
     },
-
-    update: async (groupId: string, updates: Partial<Pick<Group, 'name' | 'sort_order'>>): Promise<Group> => {
-      const { data, error } = await supabase
-        .from('groups')
-        .update(updates)
-        .eq('id', groupId)
-        .select()
-        .single()
-
-      if (error) throw new Error(error.message)
-      return data as Group
+    delete: async (groupId: string) => {
+      const s = dataS(); const i = s.groups.findIndex(g => g.id === groupId)
+      if (i === -1) throw new Error('小组不存在')
+      s.groups[i].is_deleted = true; saveData(s)
     },
-
-    delete: async (groupId: string): Promise<void> => {
-      const { error } = await supabase
-        .from('groups')
-        .update({ is_deleted: true })
-        .eq('id', groupId)
-
-      if (error) throw new Error(error.message)
-    },
-
-    reorder: async (orderedIds: string[]): Promise<void> => {
-      for (let i = 0; i < orderedIds.length; i++) {
-        await supabase
-          .from('groups')
-          .update({ sort_order: i })
-          .eq('id', orderedIds[i])
-      }
+    reorder: async (orderedIds: string[]) => {
+      const s = dataS(); orderedIds.forEach((id,i) => { const g = s.groups.find(g2 => g2.id === id); if (g) g.sort_order = i }); saveData(s)
     },
   },
 
-  // Group Members
   groupMembers: {
-    list: async (groupId: string): Promise<GroupMember[]> => {
-      const { data, error } = await supabase
-        .from('group_members')
-        .select('*')
-        .eq('group_id', groupId)
-        .eq('is_removed', false)
-        .order('created_at')
-
-      if (error) throw new Error(error.message)
-      return data as GroupMember[]
+    list: async (groupId: string) => {
+      return dataS().group_members.filter(m => m.group_id === groupId && !m.is_removed).sort((a,b) => new Date(a.created_at).getTime() - new Date(b.created_at).getTime())
     },
-
-    add: async (groupId: string, name: string): Promise<GroupMember> => {
-      const { data, error } = await supabase
-        .from('group_members')
-        .insert({ group_id: groupId, name })
-        .select()
-        .single()
-
-      if (error) throw new Error(error.message)
-      return data as GroupMember
+    add: async (groupId: string, name: string) => {
+      const s = dataS()
+      if (s.group_members.find(m => m.group_id === groupId && m.name === name && !m.is_removed)) throw new Error('该成员已存在')
+      const m: GroupMember = { id: generateId(), group_id: groupId, name, is_removed: false, created_at: now() }
+      s.group_members.push(m); saveData(s); return m
     },
-
-    update: async (memberId: string, name: string): Promise<GroupMember> => {
-      const { data, error } = await supabase
-        .from('group_members')
-        .update({ name })
-        .eq('id', memberId)
-        .select()
-        .single()
-
-      if (error) throw new Error(error.message)
-      return data as GroupMember
+    update: async (memberId: string, name: string) => {
+      const s = dataS(); const i = s.group_members.findIndex(m => m.id === memberId)
+      if (i === -1) throw new Error('成员不存在')
+      s.group_members[i].name = name; saveData(s); return s.group_members[i]
     },
-
-    remove: async (memberId: string): Promise<void> => {
-      const { error } = await supabase
-        .from('group_members')
-        .update({ is_removed: true })
-        .eq('id', memberId)
-
-      if (error) throw new Error(error.message)
+    remove: async (memberId: string) => {
+      const s = dataS(); const i = s.group_members.findIndex(m => m.id === memberId)
+      if (i === -1) throw new Error('成员不存在')
+      s.group_members[i].is_removed = true; saveData(s)
     },
-
-    importFromText: async (groupId: string, text: string): Promise<GroupMember[]> => {
-      const names = text
-        .split(/[\n,，；;]+/)
-        .map(n => n.trim())
-        .filter(n => n.length > 0)
+    importFromText: async (groupId: string, text: string) => {
+      const names = text.split(/[\n,，；;]+/).map(n => n.trim()).filter(n => n.length > 0)
       const imported: GroupMember[] = []
-      for (const name of names) {
-        try {
-          const member = await mockDb.groupMembers.add(groupId, name)
-          imported.push(member)
-        } catch {
-          // Skip duplicates
-        }
-      }
+      for (const name of names) { try { imported.push(await mockDb.groupMembers.add(groupId, name)) } catch {} }
       return imported
     },
   },
 
-  // Score Records
   scores: {
-    insert: async (record: Omit<ScoreRecord, 'id' | 'created_at' | 'is_revoked' | 'revoked_at'>): Promise<ScoreRecord> => {
-      const { data, error } = await supabase
-        .from('score_records')
-        .insert({
-          project_id: record.project_id,
-          group_id: record.group_id,
-          group_member_id: record.group_member_id || null,
-          score_date: record.score_date,
-          score_value: record.score_value,
-          operator_id: record.operator_id,
-          memo: record.memo || null,
-        })
-        .select()
-        .single()
-
-      if (error) throw new Error(error.message)
-      return data as ScoreRecord
+    insert: async (record: Omit<ScoreRecord, 'id'|'created_at'|'is_revoked'|'revoked_at'>) => {
+      const s = dataS(); const r: ScoreRecord = { ...record, id: generateId(), is_revoked: false, revoked_at: null, created_at: now() }
+      s.score_records.push(r); saveData(s); return r
     },
-
-    revoke: async (recordId: string): Promise<ScoreRecord> => {
-      const { data, error } = await supabase
-        .from('score_records')
-        .update({ is_revoked: true, revoked_at: now() })
-        .eq('id', recordId)
-        .select()
-        .single()
-
-      if (error) throw new Error(error.message)
-      return data as ScoreRecord
+    revoke: async (recordId: string) => {
+      const s = dataS(); const i = s.score_records.findIndex(r => r.id === recordId)
+      if (i === -1) throw new Error('记录不存在')
+      if (s.score_records[i].is_revoked) throw new Error('记录已被撤销')
+      if (Date.now() - new Date(s.score_records[i].created_at).getTime() > 5*60*1000) throw new Error('超过5分钟，无法撤销')
+      s.score_records[i].is_revoked = true; s.score_records[i].revoked_at = now(); saveData(s); return s.score_records[i]
     },
-
-    list: async (projectId: string, filters?: {
-      groupId?: string
-      dateFrom?: string
-      dateTo?: string
-    }): Promise<ScoreRecord[]> => {
-      let query = supabase
-        .from('score_records')
-        .select('*')
-        .eq('project_id', projectId)
-
-      if (filters?.groupId) query = query.eq('group_id', filters.groupId)
-      if (filters?.dateFrom) query = query.gte('score_date', filters.dateFrom)
-      if (filters?.dateTo) query = query.lte('score_date', filters.dateTo)
-
-      const { data, error } = await query.order('created_at', { ascending: false })
-
-      if (error) throw new Error(error.message)
-      return data as ScoreRecord[]
+    list: async (projectId: string, filters?: { groupId?: string; dateFrom?: string; dateTo?: string }) => {
+      let r = dataS().score_records.filter(r2 => r2.project_id === projectId)
+      if (filters?.groupId) r = r.filter(r2 => r2.group_id === filters.groupId)
+      if (filters?.dateFrom) r = r.filter(r2 => r2.score_date >= filters.dateFrom!)
+      if (filters?.dateTo) r = r.filter(r2 => r2.score_date <= filters.dateTo!)
+      return r.sort((a,b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime())
     },
-
-    getRecent: async (projectId: string, limit = 5): Promise<ScoreRecord[]> => {
-      const { data, error } = await supabase
-        .from('score_records')
-        .select('*')
-        .eq('project_id', projectId)
-        .order('created_at', { ascending: false })
-        .limit(limit)
-
-      if (error) throw new Error(error.message)
-      return data as ScoreRecord[]
+    getRecent: async (projectId: string, limit = 5) => {
+      return dataS().score_records.filter(r => r.project_id === projectId).sort((a,b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime()).slice(0, limit)
     },
-
-    getGroupRanking: async (projectId: string, dateFrom?: string, dateTo?: string): Promise<{
-      group_id: string; group_name: string; total_score: number; gap_to_first: number
-    }[]> => {
-      const { data: groups, error: err1 } = await supabase
-        .from('groups')
-        .select('id, name')
-        .eq('project_id', projectId)
-        .eq('is_deleted', false)
-
-      if (err1) throw new Error(err1.message)
-
-      const rankings = await Promise.all(groups.map(async g => {
-        let query = supabase
-          .from('score_records')
-          .select('score_value')
-          .eq('project_id', projectId)
-          .eq('group_id', g.id)
-          .eq('is_revoked', false)
-
-        if (dateFrom) query = query.gte('score_date', dateFrom)
-        if (dateTo) query = query.lte('score_date', dateTo)
-
-        const { data: records, error } = await query
-
-        if (error) return { group_id: g.id, group_name: g.name, total_score: 0, gap_to_first: 0 }
-        const total = records.reduce((sum, r) => sum + r.score_value, 0)
-        return { group_id: g.id, group_name: g.name, total_score: total, gap_to_first: 0 }
-      }))
-
-      rankings.sort((a, b) => b.total_score - a.total_score)
-      if (rankings.length > 0) {
-        const firstScore = rankings[0].total_score
-        rankings.forEach(r => { r.gap_to_first = firstScore - r.total_score })
-      }
-      return rankings
-    },
-
-    getMemberRanking: async (projectId: string, dateFrom?: string, dateTo?: string, groupId?: string): Promise<{
-      member_id: string; member_name: string; group_id: string; group_name: string; total_score: number
-    }[]> => {
-      const { data: members, error: err1 } = await supabase
-        .from('group_members')
-        .select('id, name, group_id, groups!inner(name, project_id, is_deleted)')
-        .eq('is_removed', false)
-
-      if (err1) throw new Error(err1.message)
-
-      const filtered = (members as any[]).filter(m => {
-        const g = m.groups
-        if (g.is_deleted || g.project_id !== projectId) return false
-        if (groupId && m.group_id !== groupId) return false
-        return true
+    getGroupRanking: async (projectId: string, dateFrom?: string, dateTo?: string) => {
+      const s = dataS(); const groups = s.groups.filter(g => g.project_id === projectId && !g.is_deleted)
+      const ranks = groups.map(g => {
+        let recs = s.score_records.filter(r => r.project_id === projectId && r.group_id === g.id && !r.is_revoked)
+        if (dateFrom) recs = recs.filter(r => r.score_date >= dateFrom)
+        if (dateTo) recs = recs.filter(r => r.score_date <= dateTo)
+        return { group_id: g.id, group_name: g.name, total_score: recs.reduce((sm,r) => sm+r.score_value,0), gap_to_first: 0 }
       })
-
-      const result = await Promise.all(filtered.map(async m => {
-        let query = supabase
-          .from('score_records')
-          .select('score_value')
-          .eq('project_id', projectId)
-          .eq('group_member_id', m.id)
-          .eq('is_revoked', false)
-
-        if (dateFrom) query = query.gte('score_date', dateFrom)
-        if (dateTo) query = query.lte('score_date', dateTo)
-
-        const { data: records, error } = await query
-        if (error) return { member_id: m.id, member_name: m.name, group_id: m.group_id, group_name: m.groups?.name || '', total_score: 0 }
-        const total = records.reduce((sum, r) => sum + r.score_value, 0)
-        return { member_id: m.id, member_name: m.name, group_id: m.group_id, group_name: m.groups?.name || '', total_score: total }
-      }))
-
-      return result.sort((a, b) => b.total_score - a.total_score)
+      ranks.sort((a,b) => b.total_score - a.total_score)
+      if (ranks.length > 0) { const first = ranks[0].total_score; ranks.forEach(r => { r.gap_to_first = first - r.total_score }) }
+      return ranks
     },
-
-    getDailySummary: async (projectId: string, dateFrom?: string, dateTo?: string): Promise<{
-      date: string; total_score: number; record_count: number
-    }[]> => {
-      let query = supabase
-        .from('score_records')
-        .select('score_date, score_value')
-        .eq('project_id', projectId)
-        .eq('is_revoked', false)
-
-      if (dateFrom) query = query.gte('score_date', dateFrom)
-      if (dateTo) query = query.lte('score_date', dateTo)
-
-      const { data: records, error } = await query.order('score_date')
-
-      if (error) throw new Error(error.message)
-
-      const dailyMap = new Map<string, { total: number; count: number }>()
-      records.forEach(r => {
-        const cur = dailyMap.get(r.score_date) || { total: 0, count: 0 }
-        cur.total += r.score_value
-        cur.count += 1
-        dailyMap.set(r.score_date, cur)
+    getMemberRanking: async (projectId: string, dateFrom?: string, dateTo?: string, groupId?: string) => {
+      const s = dataS(); const groups = s.groups.filter(g => g.project_id === projectId && !g.is_deleted)
+      const gMap = new Map(groups.map(g => [g.id, g.name]))
+      const members = s.group_members.filter(m => {
+        if (m.is_removed) return false; const g = groups.find(g2 => g2.id === m.group_id)
+        return !!(g && !g.is_deleted && (!groupId || m.group_id === groupId))
       })
-
-      return Array.from(dailyMap.entries())
-        .map(([date, d]) => ({ date, total_score: d.total, record_count: d.count }))
-        .sort((a, b) => a.date.localeCompare(b.date))
+      return members.map(m => {
+        let recs = s.score_records.filter(r => r.project_id === projectId && r.group_member_id === m.id && !r.is_revoked)
+        if (dateFrom) recs = recs.filter(r => r.score_date >= dateFrom)
+        if (dateTo) recs = recs.filter(r => r.score_date <= dateTo)
+        return { member_id: m.id, member_name: m.name, group_id: m.group_id, group_name: gMap.get(m.group_id)||'', total_score: recs.reduce((sm,r) => sm+r.score_value,0) }
+      }).sort((a,b) => b.total_score - a.total_score)
     },
-
-    clearAll: async (projectId: string): Promise<number> => {
-      const { count, error } = await supabase
-        .from('score_records')
-        .delete({ count: 'exact' })
-        .eq('project_id', projectId)
-
-      if (error) throw new Error(error.message)
-      return count || 0
+    getDailySummary: async (projectId: string, dateFrom?: string, dateTo?: string) => {
+      const s = dataS(); let recs = s.score_records.filter(r => r.project_id === projectId && !r.is_revoked)
+      if (dateFrom) recs = recs.filter(r => r.score_date >= dateFrom)
+      if (dateTo) recs = recs.filter(r => r.score_date <= dateTo)
+      const map = new Map<string, { total: number; count: number }>()
+      recs.forEach(r => { const c = map.get(r.score_date)||{total:0,count:0}; c.total += r.score_value; c.count++; map.set(r.score_date, c) })
+      return Array.from(map.entries()).map(([d,v]) => ({ date: d, total_score: v.total, record_count: v.count })).sort((a,b) => a.date.localeCompare(b.date))
     },
-
-    getAllDates: async (projectId: string): Promise<string[]> => {
-      const { data, error } = await supabase
-        .from('score_records')
-        .select('score_date')
-        .eq('project_id', projectId)
-        .order('score_date')
-
-      if (error) throw new Error(error.message)
-      const dates = new Set(data.map(r => r.score_date))
-      return Array.from(dates)
+    clearAll: async (projectId: string) => {
+      const s = dataS(); const before = s.score_records.filter(r => r.project_id === projectId).length
+      s.score_records = s.score_records.filter(r => r.project_id !== projectId); saveData(s); return before
+    },
+    getAllDates: async (projectId: string) => {
+      const dates = new Set(dataS().score_records.filter(r => r.project_id === projectId).map(r => r.score_date))
+      return Array.from(dates).sort()
     },
   },
 }
+
+// Seed data
+export function seedMockData(): void {
+  if (localStorage.getItem(STORAGE_PREFIX + 'seeded')) return
+
+  const auth: AuthStore = { users: [], sessions: {} }
+  const uA: User = { id: 'user-admin-01', nickname: '王老师', email: 'wang@example.com', created_at: '2026-05-01T08:00:00.000Z', updated_at: '2026-05-01T08:00:00.000Z' }
+  const uB: User = { id: 'user-editor-01', nickname: '小李', email: 'li@example.com', created_at: '2026-05-01T08:00:00.000Z', updated_at: '2026-05-01T08:00:00.000Z' }
+  const uC: User = { id: 'user-editor-02', nickname: '小张', email: 'zhang@example.com', created_at: '2026-05-01T08:00:00.000Z', updated_at: '2026-05-01T08:00:00.000Z' }
+  auth.users = [uA, uB, uC]
+  const token = 'mock-token-admin'
+  auth.sessions[token] = { userId: uA.id, expiresAt: new Date(Date.now() + 7*86400000).toISOString() }
+  writeStore('auth', auth)
+
+  const data: DataStore = { projects: [], project_members: [], groups: [], group_members: [], score_records: [] }
+  const p1: Project = { id: 'proj-001', name: '第3期训练营', description: '团队协作与领导力培训', owner_id: uA.id, is_deleted: false, created_at: '2026-05-10T09:00:00.000Z', updated_at: '2026-05-10T09:00:00.000Z' }
+  const p2: Project = { id: 'proj-002', name: '产品创新工作坊', description: '为期2天的创新思维与产品设计培训', owner_id: uA.id, is_deleted: false, created_at: '2026-05-08T14:00:00.000Z', updated_at: '2026-05-08T14:00:00.000Z' }
+  data.projects = [p1, p2]
+  data.project_members = [
+    { id: 'pm-001', project_id: p1.id, user_id: uA.id, role: 'owner', joined_at: '2026-05-10T09:00:00.000Z' },
+    { id: 'pm-002', project_id: p1.id, user_id: uB.id, role: 'editor', joined_at: '2026-05-10T09:00:00.000Z' },
+    { id: 'pm-003', project_id: p1.id, user_id: uC.id, role: 'editor', joined_at: '2026-05-10T09:00:00.000Z' },
+    { id: 'pm-004', project_id: p2.id, user_id: uA.id, role: 'owner', joined_at: '2026-05-08T14:00:00.000Z' },
+    { id: 'pm-005', project_id: p2.id, user_id: uB.id, role: 'viewer', joined_at: '2026-05-08T14:00:00.000Z' },
+  ]
+  const gn = ['龙腾队','虎跃队','凤翔队','鲲鹏队','麒麟队','猎豹队']
+  const g1 = gn.map((n,i) => ({ id: `group-p1-${i+1}`, project_id: p1.id, name: n, sort_order: i, is_deleted: false, created_at: '2026-05-10T09:00:00.000Z' }))
+  const g2 = ['创意组','执行组','技术组','市场组'].map((n,i) => ({ id: `group-p2-${i+1}`, project_id: p2.id, name: n, sort_order: i, is_deleted: false, created_at: '2026-05-08T14:00:00.000Z' }))
+  data.groups = [...g1, ...g2]
+  const mn = [['张三','李四','王五','赵六'],['钱七','孙八','周九','吴十'],['郑一','陈二','林三','黄四'],['杨五','刘六','沈七','韩八'],['马九','朱十','胡一','高二'],['林一','何二','郭三','罗四']]
+  data.group_members = g1.flatMap((g,i) => mn[i].map(n => ({ id: `gm-${g.id}-${n}`, group_id: g.id, name: n, is_removed: false, created_at: '2026-05-10T09:00:00.000Z' })))
+  const days = ['2026-05-10','2026-05-11','2026-05-12']
+  const ops = [uA.id, uB.id, uC.id]
+  const seed = [
+    [0,200,0],[1,200,1],[2,500,0],[0,100,1],[3,200,0],[4,300,1],[5,100,0],[1,500,0],[2,100,1],[0,1000,0],
+    [4,200,0],[3,100,1],[5,200,1],[1,100,0],[2,200,0],[0,200,0],[3,500,1],[4,100,0],[5,300,0],[1,200,1],
+    [2,100,0],[0,200,1],[3,200,0],[4,500,0],[5,100,1],[1,1000,0],[2,200,1],[0,500,0],
+  ]
+  data.score_records = seed.map((s,i) => ({
+    id: `sr-p1-${i+1}`, project_id: p1.id, group_id: g1[s[0]].id, group_member_id: null,
+    score_date: days[Math.floor(i/(seed.length/days.length))], score_value: s[1], operator_id: ops[s[2]],
+    is_revoked: false, revoked_at: null, memo: '',
+    created_at: new Date(`2026-05-${10+Math.floor(i/(seed.length/days.length))}T${String(9+(i%8)).padStart(2,'0')}:${String((i*7)%60).padStart(2,'0')}:00.000Z`).toISOString(),
+  }))
+  writeStore('data', data)
+  setCurrentToken(token)
+  localStorage.setItem(STORAGE_PREFIX + 'seeded', '1')
+}
+
+// Remove Supabase import — use localStorage only
+// Keep seedData import from App.tsx working

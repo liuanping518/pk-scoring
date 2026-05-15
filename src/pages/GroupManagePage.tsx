@@ -1,5 +1,6 @@
-import { useState, useMemo, useCallback } from 'react'
+import { useState, useEffect, useCallback } from 'react'
 import { useParams, useNavigate } from 'react-router-dom'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { mockDb } from '@/services/mockDb'
 import { useToast } from '@/components/ui/toast'
 import { Button } from '@/components/ui/button'
@@ -15,8 +16,13 @@ export function GroupManagePage() {
   const { projectId = '' } = useParams<{ projectId: string }>()
   const navigate = useNavigate()
   const { toast } = useToast()
+  const queryClient = useQueryClient()
 
-  const [groups, setGroups] = useState(() => mockDb.groups.list(projectId))
+  const { data: groups = [] } = useQuery({
+    queryKey: ['groups', projectId],
+    queryFn: () => mockDb.groups.list(projectId),
+  })
+
   const [showCreate, setShowCreate] = useState(false)
   const [newGroupName, setNewGroupName] = useState('')
   const [editGroupId, setEditGroupId] = useState('')
@@ -33,38 +39,49 @@ export function GroupManagePage() {
   const [editMemberName, setEditMemberName] = useState('')
   const [importTab, setImportTab] = useState<'text' | 'csv'>('text')
   const [csvPreviewNames, setCsvPreviewNames] = useState<string[]>([])
+  const [membersCache, setMembersCache] = useState<Record<string, GroupMember[]>>({})
 
-  const refresh = () => setGroups(mockDb.groups.list(projectId))
+  // Fetch members when a group is expanded
+  const { data: expandedMembers } = useQuery({
+    queryKey: ['groupMembers', expandedGroup],
+    queryFn: () => mockDb.groupMembers.list(expandedGroup),
+    enabled: !!expandedGroup,
+  })
 
-  const handleCreate = () => {
+  const getMembers = useCallback((groupId: string): GroupMember[] => {
+    if (groupId === expandedGroup && expandedMembers) return expandedMembers
+    return membersCache[groupId] || []
+  }, [expandedGroup, expandedMembers, membersCache])
+
+  const handleCreate = async () => {
     if (!newGroupName.trim()) return
-    mockDb.groups.create(projectId, newGroupName.trim())
+    await mockDb.groups.create(projectId, newGroupName.trim())
+    queryClient.invalidateQueries({ queryKey: ['groups', projectId] })
     toast({ title: '小组已创建', variant: 'success' })
     setNewGroupName('')
     setShowCreate(false)
-    refresh()
   }
 
-  const handleEdit = (groupId: string) => {
+  const handleEdit = async (groupId: string) => {
     if (!editGroupName.trim()) return
-    mockDb.groups.update(groupId, { name: editGroupName.trim() })
+    await mockDb.groups.update(groupId, { name: editGroupName.trim() })
+    queryClient.invalidateQueries({ queryKey: ['groups', projectId] })
     toast({ title: '组名已更新', variant: 'success' })
     setEditGroupId('')
-    refresh()
   }
 
-  const handleDelete = (groupId: string) => {
-    mockDb.groups.delete(groupId)
+  const handleDelete = async (groupId: string) => {
+    await mockDb.groups.delete(groupId)
+    queryClient.invalidateQueries({ queryKey: ['groups', projectId] })
     toast({ title: '小组已删除', variant: 'success' })
     setDeleteConfirmOpen(false)
     setDeleteGroupId('')
-    refresh()
   }
 
-  const handleImport = () => {
+  const handleImport = async () => {
     if (importTab === 'text') {
       if (!importText.trim()) return
-      const result = mockDb.groupMembers.importFromText(importGroupId, importText.trim())
+      const result = await mockDb.groupMembers.importFromText(importGroupId, importText.trim())
       toast({ title: `导入了 ${result.length} 名成员`, variant: 'success' })
       setImportOpen(false)
       setImportText('')
@@ -72,14 +89,16 @@ export function GroupManagePage() {
       if (csvPreviewNames.length === 0) return
       let imported = 0
       for (const name of csvPreviewNames) {
-        try { mockDb.groupMembers.add(importGroupId, name); imported++ } catch { /* duplicate */ }
+        try { await mockDb.groupMembers.add(importGroupId, name); imported++ } catch { /* duplicate */ }
       }
       toast({ title: `导入了 ${imported} 名成员`, variant: 'success' })
       setImportOpen(false)
       setCsvPreviewNames([])
       setImportTab('text')
     }
-    refresh()
+    if (importGroupId) {
+      queryClient.invalidateQueries({ queryKey: ['groupMembers', importGroupId] })
+    }
   }
 
   const handleCsvFile = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -89,11 +108,9 @@ export function GroupManagePage() {
     reader.onload = (ev) => {
       const text = ev.target?.result as string
       if (!text) return
-      // Parse CSV: first column per line is the name
       const names = text
         .split(/\r?\n/)
         .map(line => {
-          // Handle quoted values: "Name,With,Commas", value2
           const firstCol = line.match(/^"([^"]*)"|^([^,]*)/)?.[1] || line.match(/^"([^"]*)"|^([^,]*)/)?.[2] || ''
           return firstCol.trim()
         })
@@ -101,43 +118,38 @@ export function GroupManagePage() {
       setCsvPreviewNames(names)
     }
     reader.readAsText(file)
-    // Reset file input
     e.target.value = ''
   }
 
-  const handleAddMember = (groupId: string) => {
+  const handleAddMember = async (groupId: string) => {
     if (!newMemberName.trim()) return
     try {
-      mockDb.groupMembers.add(groupId, newMemberName.trim())
+      await mockDb.groupMembers.add(groupId, newMemberName.trim())
+      queryClient.invalidateQueries({ queryKey: ['groupMembers', groupId] })
       toast({ title: '成员已添加', variant: 'success' })
       setNewMemberName('')
       setAddMemberGroupId('')
-      refresh()
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : '添加失败'
       toast({ title: message, variant: 'error' })
     }
   }
 
-  const handleRenameMember = (memberId: string) => {
+  const handleRenameMember = async (memberId: string, groupId: string) => {
     if (!editMemberName.trim()) return
-    mockDb.groupMembers.update(memberId, editMemberName.trim())
+    await mockDb.groupMembers.update(memberId, editMemberName.trim())
+    queryClient.invalidateQueries({ queryKey: ['groupMembers', groupId] })
     toast({ title: '已重命名', variant: 'success' })
     setEditMemberId('')
-    refresh()
   }
 
-  const handleRemoveMember = (memberId: string) => {
-    mockDb.groupMembers.remove(memberId)
+  const handleRemoveMember = async (memberId: string, groupId: string) => {
+    await mockDb.groupMembers.remove(memberId)
+    queryClient.invalidateQueries({ queryKey: ['groupMembers', groupId] })
     toast({ title: '成员已移除', variant: 'success' })
-    refresh()
   }
 
-  const getMembers = (groupId: string): GroupMember[] => {
-    return mockDb.groupMembers.list(groupId)
-  }
-
-  const moveGroup = (index: number, direction: -1 | 1) => {
+  const moveGroup = async (index: number, direction: -1 | 1) => {
     const newGroups = [...groups]
     const targetIndex = index + direction
     if (targetIndex < 0 || targetIndex >= newGroups.length) return
@@ -145,8 +157,8 @@ export function GroupManagePage() {
     const temp = ids[index]
     ids[index] = ids[targetIndex]
     ids[targetIndex] = temp
-    mockDb.groups.reorder(ids)
-    refresh()
+    await mockDb.groups.reorder(ids)
+    queryClient.invalidateQueries({ queryKey: ['groups', projectId] })
   }
 
   return (
@@ -254,9 +266,9 @@ export function GroupManagePage() {
                                 onChange={(e) => setEditMemberName(e.target.value)}
                                 className="h-7 text-sm flex-1"
                                 autoFocus
-                                onKeyDown={(e) => e.key === 'Enter' && handleRenameMember(member.id)}
+                                onKeyDown={(e) => e.key === 'Enter' && handleRenameMember(member.id, group.id)}
                               />
-                              <Button size="sm" onClick={() => handleRenameMember(member.id)}>保存</Button>
+                              <Button size="sm" onClick={() => handleRenameMember(member.id, group.id)}>保存</Button>
                               <Button size="sm" variant="ghost" onClick={() => setEditMemberId('')}><X size={14} /></Button>
                             </div>
                           ) : (
@@ -270,7 +282,7 @@ export function GroupManagePage() {
                                   <Edit3 size={12} />
                                 </button>
                                 <button
-                                  onClick={() => handleRemoveMember(member.id)}
+                                  onClick={() => handleRemoveMember(member.id, group.id)}
                                   className="p-1 text-gray-400 hover:text-red-500"
                                 >
                                   <Trash2 size={12} />

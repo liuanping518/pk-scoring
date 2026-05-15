@@ -1,5 +1,6 @@
-import { useState, useMemo } from 'react'
+import { useState } from 'react'
 import { useNavigate } from 'react-router-dom'
+import { useQuery } from '@tanstack/react-query'
 import { useAuth } from '@/stores/AuthContext'
 import { mockDb } from '@/services/mockDb'
 import { Button } from '@/components/ui/button'
@@ -16,17 +17,23 @@ export function ProjectListPage() {
   const navigate = useNavigate()
   const [search, setSearch] = useState('')
 
-  const projects = useMemo(() => {
-    if (!user) return []
-    const list = mockDb.projects.list(user.id)
-    return list
-      .filter(p => p.name.toLowerCase().includes(search.toLowerCase()))
-      .map(p => {
-        const memberCount = mockDb.members.list(p.id).length
-        const groupCount = mockDb.groups.list(p.id).length
-        return { ...p, memberCount, groupCount }
-      })
-  }, [user, search])
+  const { data: projects = [] } = useQuery({
+    queryKey: ['projects', user?.id, search],
+    queryFn: async () => {
+      if (!user) return []
+      const list = await mockDb.projects.list(user.id)
+      const filtered = list.filter(p => p.name.toLowerCase().includes(search.toLowerCase()))
+      const enriched = await Promise.all(
+        filtered.map(async p => {
+          const members = await mockDb.members.list(p.id)
+          const groups = await mockDb.groups.list(p.id)
+          return { ...p, memberCount: members.length, groupCount: groups.length }
+        })
+      )
+      return enriched
+    },
+    enabled: !!user,
+  })
 
   const handleProjectClick = (projectId: string) => {
     navigate(`/projects/${projectId}/score`)

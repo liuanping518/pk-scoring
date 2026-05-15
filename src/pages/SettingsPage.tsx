@@ -1,5 +1,6 @@
-import { useState, useMemo } from 'react'
+import { useState } from 'react'
 import { useParams, useNavigate } from 'react-router-dom'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { useAuth } from '@/stores/AuthContext'
 import { mockDb } from '@/services/mockDb'
 import { useToast } from '@/components/ui/toast'
@@ -18,10 +19,23 @@ export function SettingsPage() {
   const navigate = useNavigate()
   const { user, signOut } = useAuth()
   const { toast } = useToast()
+  const queryClient = useQueryClient()
 
-  const project = useMemo(() => mockDb.projects.get(projectId), [projectId])
-  const members = useMemo(() => mockDb.members.list(projectId), [projectId])
-  const userRole = useMemo(() => user ? mockDb.projects.getUserRole(projectId, user.id) : null, [projectId, user])
+  const { data: project } = useQuery({
+    queryKey: ['project', projectId],
+    queryFn: () => mockDb.projects.get(projectId),
+  })
+
+  const { data: members = [] } = useQuery({
+    queryKey: ['members', projectId],
+    queryFn: () => mockDb.members.list(projectId),
+  })
+
+  const { data: userRole } = useQuery({
+    queryKey: ['userRole', projectId, user?.id],
+    queryFn: () => user ? mockDb.projects.getUserRole(projectId, user.id) : null,
+    enabled: !!user,
+  })
 
   // Edit project
   const [editName, setEditName] = useState(project?.name || '')
@@ -46,7 +60,8 @@ export function SettingsPage() {
     if (!editName.trim()) return
     setSaving(true)
     try {
-      mockDb.projects.update(projectId, { name: editName.trim(), description: editDesc.trim() })
+      await mockDb.projects.update(projectId, { name: editName.trim(), description: editDesc.trim() })
+      queryClient.invalidateQueries({ queryKey: ['project', projectId] })
       toast({ title: '项目信息已更新', variant: 'success' })
     } catch (err: unknown) {
       toast({ title: '更新失败', variant: 'error' })
@@ -55,14 +70,16 @@ export function SettingsPage() {
     }
   }
 
-  const handleAddMember = () => {
-    const foundUser = mockDb.members.searchUsers(addEmail).find(u => u.email === addEmail)
+  const handleAddMember = async () => {
+    const foundUsers = await mockDb.members.searchUsers(addEmail)
+    const foundUser = foundUsers.find(u => u.email === addEmail)
     if (!foundUser) {
       setAddError('未找到该用户')
       return
     }
     try {
-      mockDb.members.addUser(projectId, foundUser.id, addRole)
+      await mockDb.members.addUser(projectId, foundUser.id, addRole)
+      queryClient.invalidateQueries({ queryKey: ['members', projectId] })
       toast({ title: '成员已添加', variant: 'success' })
       setAddOpen(false)
       setAddEmail('')
@@ -73,27 +90,29 @@ export function SettingsPage() {
     }
   }
 
-  const handleRemoveMember = (memberId: string) => {
+  const handleRemoveMember = async (memberId: string) => {
     try {
-      mockDb.members.remove(memberId)
+      await mockDb.members.remove(memberId)
+      queryClient.invalidateQueries({ queryKey: ['members', projectId] })
       toast({ title: '成员已移除', variant: 'success' })
     } catch (err: unknown) {
       toast({ title: '移除失败', variant: 'error' })
     }
   }
 
-  const handleUpdateRole = (memberId: string, role: string) => {
+  const handleUpdateRole = async (memberId: string, role: string) => {
     try {
-      mockDb.members.updateRole(memberId, role)
+      await mockDb.members.updateRole(memberId, role)
+      queryClient.invalidateQueries({ queryKey: ['members', projectId] })
       toast({ title: '角色已更新', variant: 'success' })
     } catch (err: unknown) {
       toast({ title: '更新失败', variant: 'error' })
     }
   }
 
-  const handleDeleteProject = () => {
+  const handleDeleteProject = async () => {
     try {
-      mockDb.projects.delete(projectId)
+      await mockDb.projects.delete(projectId)
       toast({ title: '项目已删除', variant: 'success' })
       navigate('/projects')
     } catch (err: unknown) {
@@ -101,13 +120,13 @@ export function SettingsPage() {
     }
   }
 
-  const handleClearScores = () => {
+  const handleClearScores = async () => {
     if (clearPassword !== CLEAR_PASSWORD) {
       setClearError('密码错误')
       return
     }
     try {
-      const count = mockDb.scores.clearAll(projectId)
+      const count = await mockDb.scores.clearAll(projectId)
       toast({ title: `已清空 ${count} 条记分记录`, variant: 'success' })
       setClearOpen(false)
       setClearPassword('')

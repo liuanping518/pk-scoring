@@ -1,5 +1,6 @@
-import { useState, useMemo } from 'react'
+import { useState } from 'react'
 import { useParams } from 'react-router-dom'
+import { useQuery } from '@tanstack/react-query'
 import { mockDb } from '@/services/mockDb'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Tabs, TabsContent } from '@/components/ui/tabs'
@@ -13,34 +14,37 @@ export function StatsPage() {
   const { projectId = '' } = useParams<{ projectId: string }>()
   const [activeTab, setActiveTab] = useState<'daily' | 'group' | 'member'>('daily')
 
-  const allDates = useMemo(() => mockDb.scores.getAllDates(projectId), [projectId])
+  const { data: allDates = [] } = useQuery({
+    queryKey: ['allDates', projectId],
+    queryFn: () => mockDb.scores.getAllDates(projectId),
+  })
   const minDate = allDates[0] || new Date().toISOString().split('T')[0]
   const maxDate = allDates[allDates.length - 1] || new Date().toISOString().split('T')[0]
 
   const [dateFrom, setDateFrom] = useState(minDate)
   const [dateTo, setDateTo] = useState(maxDate)
 
-  const groups = useMemo(() => mockDb.groups.list(projectId), [projectId])
+  const { data: groups = [] } = useQuery({
+    queryKey: ['groups', projectId],
+    queryFn: () => mockDb.groups.list(projectId),
+  })
 
-  const dailySummary = useMemo(() =>
-    mockDb.scores.getDailySummary(projectId, dateFrom, dateTo),
-    [projectId, dateFrom, dateTo]
-  )
+  const { data: dailySummary = [] } = useQuery({
+    queryKey: ['dailySummary', projectId, dateFrom, dateTo],
+    queryFn: () => mockDb.scores.getDailySummary(projectId, dateFrom, dateTo),
+  })
 
-  const groupRanks = useMemo(() =>
-    mockDb.scores.getGroupRanking(projectId, dateFrom, dateTo),
-    [projectId, dateFrom, dateTo]
-  )
+  const { data: groupRanks = [] } = useQuery({
+    queryKey: ['groupRanks', projectId, dateFrom, dateTo],
+    queryFn: () => mockDb.scores.getGroupRanking(projectId, dateFrom, dateTo),
+  })
 
-  const memberRanks = useMemo(() =>
-    mockDb.scores.getMemberRanking(projectId, dateFrom, dateTo),
-    [projectId, dateFrom, dateTo]
-  )
+  const { data: memberRanks = [] } = useQuery({
+    queryKey: ['memberRanks', projectId, dateFrom, dateTo],
+    queryFn: () => mockDb.scores.getMemberRanking(projectId, dateFrom, dateTo),
+  })
 
-  const totalScore = useMemo(() =>
-    groupRanks.reduce((s, r) => s + r.total_score, 0),
-    [groupRanks]
-  )
+  const totalScore = groupRanks.reduce((s, r) => s + r.total_score, 0)
 
   const maxDailyScore = Math.max(...dailySummary.map(d => d.total_score), 1)
   const maxGroupScore = Math.max(...groupRanks.map(r => r.total_score), 1)

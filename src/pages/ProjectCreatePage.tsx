@@ -28,7 +28,7 @@ export function ProjectCreatePage() {
 
     setLoading(true)
     try {
-      const project = mockDb.projects.create(name.trim(), description.trim(), user.id)
+      const project = await mockDb.projects.create(name.trim(), description.trim(), user.id)
       toast({ title: '项目创建成功', variant: 'success' })
       navigate(`/projects/${project.id}/groups`)
     } catch (err: unknown) {

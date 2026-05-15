@@ -1,5 +1,6 @@
-import { useState, useMemo, useCallback } from 'react'
+import { useState, useCallback } from 'react'
 import { useParams } from 'react-router-dom'
+import { useQuery } from '@tanstack/react-query'
 import { mockDb } from '@/services/mockDb'
 import { Card, CardContent } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
@@ -19,15 +20,20 @@ export function RankPage() {
   const today = new Date().toISOString().split('T')[0]
   const dateFrom = dateRange === 'today' ? today : undefined
 
-  const groups = useMemo(() => mockDb.groups.list(projectId), [projectId])
+  const { data: groups = [] } = useQuery({
+    queryKey: ['groups', projectId],
+    queryFn: () => mockDb.groups.list(projectId),
+  })
 
-  const groupRanks = useMemo(() => {
-    return mockDb.scores.getGroupRanking(projectId, dateFrom)
-  }, [projectId, dateFrom])
+  const { data: groupRanks = [] } = useQuery({
+    queryKey: ['groupRanks', projectId, dateFrom],
+    queryFn: () => mockDb.scores.getGroupRanking(projectId, dateFrom),
+  })
 
-  const memberRanks = useMemo(() => {
-    return mockDb.scores.getMemberRanking(projectId, dateFrom, selectedGroupFilter || undefined)
-  }, [projectId, dateFrom, selectedGroupFilter])
+  const { data: memberRanks = [] } = useQuery({
+    queryKey: ['memberRanks', projectId, dateFrom, selectedGroupFilter],
+    queryFn: () => mockDb.scores.getMemberRanking(projectId, dateFrom, selectedGroupFilter || undefined),
+  })
 
   const firstScore = groupRanks.length > 0 ? groupRanks[0].total_score : 0
 

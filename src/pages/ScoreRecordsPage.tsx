@@ -1,5 +1,6 @@
-import { useState, useMemo } from 'react'
+import { useState } from 'react'
 import { useParams } from 'react-router-dom'
+import { useQuery } from '@tanstack/react-query'
 import { mockDb } from '@/services/mockDb'
 import { Card, CardContent } from '@/components/ui/card'
 import { EmptyState } from '@/components/layout/EmptyState'
@@ -14,30 +15,47 @@ export function ScoreRecordsPage() {
   const [filterGroupId, setFilterGroupId] = useState('')
   const [filterDate, setFilterDate] = useState('')
 
-  const groups = useMemo(() => mockDb.groups.list(projectId), [projectId])
+  const { data: groups = [] } = useQuery({
+    queryKey: ['groups', projectId],
+    queryFn: () => mockDb.groups.list(projectId),
+  })
 
-  const records = useMemo(() => {
-    const list = mockDb.scores.list(projectId, {
-      groupId: filterGroupId || undefined,
-      dateFrom: filterDate || undefined,
-      dateTo: filterDate || undefined,
-    })
+  const { data: records = [] } = useQuery({
+    queryKey: ['scoreRecords', projectId, filterGroupId, filterDate],
+    queryFn: async () => {
+      const list = await mockDb.scores.list(projectId, {
+        groupId: filterGroupId || undefined,
+        dateFrom: filterDate || undefined,
+        dateTo: filterDate || undefined,
+      })
 
-    return list.map(r => {
-      const group = groups.find(g => g.id === r.group_id)
-      const member = r.group_member_id
-        ? mockDb.groupMembers.list(r.group_id).find(m => m.id === r.group_member_id)
-        : null
-      const operator = mockDb.members.list(projectId).find(m => m.user_id === r.operator_id)
+      // Pre-fetch groups, members, and operators for enrichment
+      const groups = await mockDb.groups.list(projectId)
+      const members = await mockDb.members.list(projectId)
 
-      return {
-        ...r,
-        group_name: group?.name || '未知',
-        member_name: member?.name || null,
-        operator_name: operator?.user?.nickname || '未知',
+      // Fetch members for all groups that appear in records
+      const groupIds = new Set(list.map(r => r.group_id))
+      const groupMembersMap: Record<string, any[]> = {}
+      for (const gid of groupIds) {
+        groupMembersMap[gid] = await mockDb.groupMembers.list(gid)
       }
-    })
-  }, [projectId, filterGroupId, filterDate, groups])
+
+      return list.map(r => {
+        const group = groups.find(g => g.id === r.group_id)
+        const member = r.group_member_id
+          ? (groupMembersMap[r.group_id] || []).find((m: any) => m.id === r.group_member_id)
+          : null
+        const operator = members.find(m => m.user_id === r.operator_id)
+
+        return {
+          ...r,
+          group_name: group?.name || '未知',
+          member_name: member?.name || null,
+          operator_name: operator?.user?.nickname || '未知',
+        }
+      })
+    },
+  })
 
   return (
     <div>
